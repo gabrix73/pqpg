@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 use pqpg::armor::{decode_armored, encode_armored};
+use pqpg::clearsign::{clearsign_text, verify_clearsign};
 use pqpg::crypto::{decrypt_message, encrypt_message, sign_data, verify_data};
 use pqpg::keys::{PrivateKey, PublicKey};
 use pqpg::keyserver::{
@@ -34,9 +35,13 @@ enum Commands {
         #[arg(short, long, default_value = "identity")]
         name: String,
 
-        /// Output directory where keys will be saved
-        #[arg(short, long, default_value = ".")]
-        out_dir: PathBuf,
+        /// Output directory where keys will be saved (default: $PQPG_DIR, $XDG_CONFIG_HOME/pqpg, ~/.config/pqpg, or ~/.pqpg)
+        #[arg(short, long)]
+        out_dir: Option<PathBuf>,
+
+        /// Overwrite existing <name>.key / <name>.pub files
+        #[arg(long)]
+        force: bool,
 
         /// Display the public key as an Air-Gapped QR code in the terminal
         #[arg(long)]
@@ -97,17 +102,35 @@ enum Commands {
         qr: bool,
     },
 
-    /// Verify a digital signature against a public key
+    /// Clearsign UTF-8 text inline with your Ed25519 private key
+    Clearsign {
+        /// Your private key file (.key)
+        #[arg(short, long)]
+        secret_key: PathBuf,
+
+        /// Input UTF-8 text file to clearsign (reads from stdin if omitted)
+        input: Option<PathBuf>,
+
+        /// Output file for clearsigned message (writes to stdout if omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
+    /// Verify a detached signature or an inline clearsigned message against a public key
     Verify {
         /// Signer's public key file (.pub)
         #[arg(short = 'k', long)]
         public_key: PathBuf,
 
-        /// Signature file (.sig)
+        /// Detached signature file (.sig). Omit to verify a clearsigned message.
         #[arg(short = 's', long)]
-        signature: PathBuf,
+        signature: Option<PathBuf>,
 
-        /// Input file that was signed (reads from stdin if omitted)
+        /// Write verified unescaped plaintext body to stdout (clearsign mode only)
+        #[arg(long)]
+        extract_body: bool,
+
+        /// Input file that was signed or clearsigned message (reads from stdin if omitted)
         input: Option<PathBuf>,
     },
 
@@ -236,6 +259,35 @@ fn write_output(output: Option<&Path>, data: &[u8]) -> Result<(), anyhow::Error>
     }
 }
 
+fn resolve_pqpg_dir_from(
+    pqpg_dir: Option<&str>,
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+) -> PathBuf {
+    if let Some(dir) = pqpg_dir.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("pqpg");
+    }
+    if let Some(h) = home.filter(|v| !v.is_empty()) {
+        let home_path = Path::new(h);
+        let dot_config = home_path.join(".config");
+        if dot_config.is_dir() {
+            return dot_config.join("pqpg");
+        }
+        return home_path.join(".pqpg");
+    }
+    PathBuf::from(".")
+}
+
+fn default_pqpg_dir() -> PathBuf {
+    let pqpg_dir = std::env::var("PQPG_DIR").ok();
+    let xdg_config = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_pqpg_dir_from(pqpg_dir.as_deref(), xdg_config.as_deref(), home.as_deref())
+}
+
 fn display_qr(data: &[u8], title: &str) -> Result<(), anyhow::Error> {
     let qr_str = render_terminal_qr(data)?;
     println!("\n--- [AIRGAP QR CODE: {}] ---", title);
@@ -249,15 +301,34 @@ fn main() -> Result<(), anyhow::Error> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Keygen { name, out_dir, qr } => {
+        Commands::Keygen {
+            name,
+            out_dir,
+            force,
+            qr,
+        } => {
+            let out_dir = out_dir.unwrap_or_else(default_pqpg_dir);
             fs::create_dir_all(&out_dir)?;
+            if out_dir != Path::new(".") {
+                let mut dperms = fs::metadata(&out_dir)?.permissions();
+                dperms.set_mode(0o700);
+                let _ = fs::set_permissions(&out_dir, dperms);
+            }
+
+            let sk_path = out_dir.join(format!("{}.key", name));
+            let pk_path = out_dir.join(format!("{}.pub", name));
+            if !force && (sk_path.exists() || pk_path.exists()) {
+                return Err(anyhow::anyhow!(
+                    "refusing to overwrite existing key files ({} or {}); use --force to overwrite",
+                    sk_path.display(),
+                    pk_path.display()
+                ));
+            }
+
             let (sk, pk) = PrivateKey::generate();
 
             let sk_armor = Zeroizing::new(encode_armored("PRIVATE KEY", &sk.to_bytes()));
             let pk_armor = encode_armored("PUBLIC KEY", &pk.to_bytes());
-
-            let sk_path = out_dir.join(format!("{}.key", name));
-            let pk_path = out_dir.join(format!("{}.pub", name));
 
             // Write private key with strict 0600 permissions
             let mut f_sk = fs::File::create(&sk_path)?;
@@ -267,6 +338,9 @@ fn main() -> Result<(), anyhow::Error> {
             fs::set_permissions(&sk_path, perms)?;
 
             fs::write(&pk_path, pk_armor.as_bytes())?;
+            let mut pk_perms = fs::metadata(&pk_path)?.permissions();
+            pk_perms.set_mode(0o644);
+            let _ = fs::set_permissions(&pk_path, pk_perms);
 
             eprintln!("Generated PQPG hybrid post-quantum keypair:");
             eprintln!("  Private key: {} (mode 0600)", sk_path.display());
@@ -352,21 +426,55 @@ fn main() -> Result<(), anyhow::Error> {
             write_output(output.as_deref(), armored.as_bytes())?;
         }
 
+        Commands::Clearsign {
+            secret_key,
+            input,
+            output,
+        } => {
+            let sk_raw = Zeroizing::new(fs::read_to_string(&secret_key)?);
+            let sk_bytes = Zeroizing::new(decode_armored(&sk_raw, "PRIVATE KEY")?);
+            let sk = PrivateKey::from_bytes(&sk_bytes)?;
+
+            let data = read_input(input.as_deref())?;
+            let text = std::str::from_utf8(&data)
+                .map_err(|e| anyhow::anyhow!("clearsign requires valid UTF-8 input: {}", e))?;
+            let signed = clearsign_text(&sk.ed25519_sk, text)?;
+            write_output(output.as_deref(), signed.as_bytes())?;
+        }
+
         Commands::Verify {
             public_key,
             signature,
+            extract_body,
             input,
         } => {
             let pk_raw = fs::read_to_string(&public_key)?;
             let pk_bytes = decode_armored(&pk_raw, "PUBLIC KEY")?;
             let pk = PublicKey::from_bytes(&pk_bytes)?;
 
-            let sig_raw = fs::read_to_string(&signature)?;
-            let sig_bytes = decode_armored(&sig_raw, "SIGNATURE")?;
-
             let data = read_input(input.as_deref())?;
-            verify_data(&pk.ed25519_pk, &data, &sig_bytes)?;
-            eprintln!("Good signature from public key {}", public_key.display());
+            if let Some(sig_path) = signature {
+                if extract_body {
+                    return Err(anyhow::anyhow!(
+                        "--extract-body is only supported for clearsign verification"
+                    ));
+                }
+                let sig_raw = fs::read_to_string(&sig_path)?;
+                let sig_bytes = decode_armored(&sig_raw, "SIGNATURE")?;
+                verify_data(&pk.ed25519_pk, &data, &sig_bytes)?;
+                eprintln!("Good signature from public key {}", public_key.display());
+            } else {
+                let text = std::str::from_utf8(&data)
+                    .map_err(|e| anyhow::anyhow!("clearsign input must be valid UTF-8: {}", e))?;
+                let verified_body = verify_clearsign(&pk.ed25519_pk, text)?;
+                eprintln!(
+                    "Good clearsign signature from public key {}",
+                    public_key.display()
+                );
+                if extract_body {
+                    write_output(None, verified_body.as_bytes())?;
+                }
+            }
         }
 
         Commands::Export {
@@ -490,4 +598,57 @@ fn main() -> Result<(), anyhow::Error> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_pqpg_dir_from;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pqpg-dir-test-{}-{}", tag, nanos));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_pqpg_dir_precedence_and_fallback() {
+        let home_with_cfg = make_temp_dir("with-cfg");
+        fs::create_dir_all(home_with_cfg.join(".config")).unwrap();
+        let home_no_cfg = make_temp_dir("no-cfg");
+
+        assert_eq!(
+            resolve_pqpg_dir_from(
+                Some("/custom/pqpg"),
+                Some("/custom/xdg"),
+                Some(home_with_cfg.to_str().unwrap())
+            ),
+            PathBuf::from("/custom/pqpg")
+        );
+        assert_eq!(
+            resolve_pqpg_dir_from(
+                None,
+                Some("/custom/xdg"),
+                Some(home_with_cfg.to_str().unwrap())
+            ),
+            PathBuf::from("/custom/xdg/pqpg")
+        );
+        assert_eq!(
+            resolve_pqpg_dir_from(None, None, Some(home_with_cfg.to_str().unwrap())),
+            home_with_cfg.join(".config").join("pqpg")
+        );
+        assert_eq!(
+            resolve_pqpg_dir_from(None, None, Some(home_no_cfg.to_str().unwrap())),
+            home_no_cfg.join(".pqpg")
+        );
+
+        let _ = fs::remove_dir_all(home_with_cfg);
+        let _ = fs::remove_dir_all(home_no_cfg);
+    }
 }

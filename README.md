@@ -113,14 +113,26 @@ pqpg --version
 
 ### 1. Generating Post-Quantum Hybrid Keys
 
-Generate a dual-stack hybrid keypair (Ed25519 signing key + X25519 DH key + ML-KEM-768 lattice KEM key):
+Generate a dual-stack hybrid keypair (Ed25519 signing key + X25519 DH key + ML-KEM-768 lattice KEM key).
+
+When `-o` / `--out-dir` is omitted, `pqpg keygen` resolves the key directory automatically (creating it with mode `0700` if missing):
+
+1. `$PQPG_DIR` (if set)
+2. `$XDG_CONFIG_HOME/pqpg` (if set)
+3. `~/.config/pqpg` (if `~/.config` exists)
+4. `~/.pqpg` (fallback when `~/.config` does not exist)
+
+Keys are named after the `-n` / `--name` handle (`<name>.key` mode `0600` and `<name>.pub` mode `0644`), and existing files are never overwritten unless `--force` is passed. Because PQPG keys carry no embedded email/UID metadata, use a separate keypair per identity/account.
 
 ```bash
-# Generates identity.key (permissions 0600) and identity.pub
-pqpg keygen -n identity
+# Generates <pqpg-dir>/alice.key (mode 0600) and <pqpg-dir>/alice.pub
+pqpg keygen -n alice
+
+# Save into an explicit directory (and optionally overwrite with --force)
+pqpg keygen -n alice -o ~/keys
 
 # Render public key as a high-density QR code in the terminal (for air-gapped systems)
-pqpg keygen -n identity --qr
+pqpg keygen -n alice --qr
 ```
 
 ### 2. File and Stream Encryption
@@ -155,8 +167,15 @@ pqpg sign -s identity.key document.pdf -o document.sig
 # Sign with interactive QR code display of the detached signature:
 pqpg sign -s identity.key document.pdf --qr
 
-# Verify the signature:
+# Verify a detached signature:
 pqpg verify -k alice.pub -s document.sig document.pdf
+
+# Clearsign UTF-8 text inline (for email and Usenet):
+pqpg clearsign -s alice.key message.txt -o message.asc
+
+# Verify an inline clearsigned message (optionally extracting the unescaped body):
+pqpg verify -k alice.pub message.asc
+pqpg verify -k alice.pub --extract-body message.asc
 ```
 
 ### 5. Katzenpost PQKeys Directory Client

@@ -1,4 +1,5 @@
 pub mod armor;
+pub mod clearsign;
 pub mod crypto;
 pub mod keys;
 pub mod keyserver;

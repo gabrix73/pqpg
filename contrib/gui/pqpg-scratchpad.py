@@ -376,7 +376,31 @@ class PQPGScratchpad(Gtk.Window):
         right_btns.pack_end(btn_clear_armored, False, False, 0)
         right_box.pack_start(right_btns, False, False, 0)
 
-        paned.add2(right_box)
+        self.armored_tabs = Gtk.Notebook()
+        self.armored_tabs.append_page(right_box, Gtk.Label(label="Armored"))
+
+        signed_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        scrolled_signed = Gtk.ScrolledWindow()
+        self.txt_signed = Gtk.TextView()
+        self.txt_signed.set_editable(False)
+        self.txt_signed.set_wrap_mode(Gtk.WrapMode.CHAR)
+        self.txt_signed.set_monospace(True)
+        scrolled_signed.add(self.txt_signed)
+        signed_box.pack_start(scrolled_signed, True, True, 0)
+
+        signed_buttons = Gtk.Box(spacing=4)
+        btn_copy_signed = Gtk.Button(label="Copia blocco")
+        btn_copy_signed.connect("clicked", lambda w: self.copy_from_buffer(self.txt_signed.get_buffer()))
+        btn_qr_signed = Gtk.Button(label="Mostra QR")
+        btn_qr_signed.connect("clicked", self.on_show_qr)
+        btn_clear_signed = Gtk.Button(label="Pulisci")
+        btn_clear_signed.connect("clicked", lambda w: self.set_text(self.txt_signed, ""))
+        signed_buttons.pack_start(btn_copy_signed, False, False, 0)
+        signed_buttons.pack_start(btn_qr_signed, False, False, 0)
+        signed_buttons.pack_end(btn_clear_signed, False, False, 0)
+        signed_box.pack_start(signed_buttons, False, False, 0)
+        self.armored_tabs.append_page(signed_box, Gtk.Label(label="Cifrato e firmato"))
+        paned.add2(self.armored_tabs)
 
         # Status Bar / Result Banner
         self.status_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -452,6 +476,8 @@ class PQPGScratchpad(Gtk.Window):
         self.set_text(self.txt_armored, "0" * 256)
         self.set_text(self.txt_plain, "")
         self.set_text(self.txt_armored, "")
+        self.set_text(self.txt_signed, "0" * 256)
+        self.set_text(self.txt_signed, "")
         self.set_status("RAM azzerata e pulita.", color=None)
 
     def on_encrypt(self, widget):
@@ -473,6 +499,7 @@ class PQPGScratchpad(Gtk.Window):
             )
             armored = proc.stdout.decode('utf-8')
             self.set_text(self.txt_armored, armored)
+            self.armored_tabs.set_current_page(0)
             self.set_status(f"✓ Cifrato con successo per {rec_name} (ML-KEM-768)", color="green")
         except subprocess.CalledProcessError as e:
             self.set_status(f"Errore cifratura: {e.stderr.decode('utf-8')}", color="red")
@@ -507,28 +534,56 @@ class PQPGScratchpad(Gtk.Window):
             self.set_status(f"Errore decifratura: {err}", color="red")
 
     def on_sign(self, widget):
-        plain = self.get_text(self.txt_plain)
-        if not plain.strip():
-            self.set_status("Nessun testo da firmare nel riquadro sinistro.", color="red")
+        ciphertext, signature = self.split_signed_armor(self.get_text(self.txt_armored))
+        message_to_sign = ciphertext if ciphertext and not signature else self.get_text(self.txt_plain)
+        if not message_to_sign.strip():
+            self.set_status("Nessun testo da firmare.", color="red")
             return
 
         try:
             proc = subprocess.run(
                 [PQPG_BIN, "sign", "-s", PQPG_KEY],
-                input=plain.encode('utf-8'),
+                input=message_to_sign.encode('utf-8'),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 check=True
             )
             sig_armored = proc.stdout.decode('utf-8')
-            self.set_text(self.txt_armored, sig_armored)
-            self.set_status("✓ Testo firmato con successo (Ed25519).", color="green")
+            if ciphertext and not signature:
+                self.set_text(self.txt_signed, ciphertext + sig_armored)
+                self.armored_tabs.set_current_page(1)
+                self.set_status("✓ Messaggio cifrato e firmato (Ed25519).", color="green")
+            else:
+                self.set_text(self.txt_armored, sig_armored)
+                self.armored_tabs.set_current_page(0)
+                self.set_status("✓ Testo firmato con successo (Ed25519).", color="green")
         except subprocess.CalledProcessError as e:
             self.set_status(f"Errore firma: {e.stderr.decode('utf-8')}", color="red")
+
+    @staticmethod
+    def split_signed_armor(armored):
+        armored = armored.strip()
+        if not armored.startswith("-----BEGIN PQPG MESSAGE-----\n"):
+            return "", ""
+        message, footer, rest = armored.partition("\n-----END PQPG MESSAGE-----")
+        if not footer:
+            return "", ""
+        rest = rest.lstrip("\n")
+        if rest and not rest.startswith("-----BEGIN PQPG SIGNATURE-----\n"):
+            return "", ""
+        return message + footer + "\n", rest
 
     def on_verify(self, widget):
         plain = self.get_text(self.txt_plain)
         armored = self.get_text(self.txt_armored)
+        if self.armored_tabs.get_current_page() == 1:
+            armored = self.get_text(self.txt_signed)
+            if not armored:
+                self.set_status("Nessun messaggio cifrato e firmato da verificare.", color="red")
+                return
+        ciphertext, signature = self.split_signed_armor(armored)
+        if signature:
+            plain, armored = ciphertext, signature
 
         if not plain.strip() or not armored.strip():
             self.set_status("Per verificare sono richiesti sia il testo (a sinistra) che la firma (a destra).", color="red")
@@ -631,19 +686,35 @@ read -n 1 -s -r -p "Premi un tasto per chiudere..."
             self.launch_terminal_qr(title, tmp_path, temp_file_to_clean=tmp_path)
             return
 
-        dialog = QRDialog(self, title, subtitle, data_str, default_filename=default_filename)
-        dialog.run()
-        dialog.destroy()
+        try:
+            dialog = QRDialog(self, title, subtitle, data_str, default_filename=default_filename)
+        except (qrcode.exceptions.DataOverflowError, ValueError) as error:
+            # Some qrcode versions report overflow as an attempt to use version 41.
+            if isinstance(error, ValueError) and str(error) != "Invalid version (was 41, expected 1 to 40)":
+                raise
+            message = "Il blocco supera la capacità di un singolo QR. Puoi copiarlo come testo."
+            self.set_status(message, color="red")
+            self.show_error(message)
+        else:
+            dialog.run()
+            dialog.destroy()
 
     def on_show_qr(self, widget):
-        armored = self.get_text(self.txt_armored)
-        if not armored.strip():
-            armored = self.get_text(self.txt_plain)
+        if self.armored_tabs.get_current_page() == 1:
+            armored = self.get_text(self.txt_signed)
+        else:
+            armored = self.get_text(self.txt_armored)
+            if not armored.strip():
+                armored = self.get_text(self.txt_plain)
         if not armored.strip():
             self.set_status("Nessun testo da convertire in QR Code.", color="red")
             return
 
-        if "-----BEGIN PQPG MESSAGE-----" in armored:
+        if self.split_signed_armor(armored)[1]:
+            title = "PQPG QR Code - Messaggio cifrato e firmato"
+            subtitle = "Blocco cifrato e firma Ed25519"
+            def_name = "pqpg-cifrato-e-firmato.png"
+        elif "-----BEGIN PQPG MESSAGE-----" in armored:
             title = "PQPG QR Code - Messaggio Cifrato"
             subtitle = "ML-KEM-768 + X25519 (Ibrido PQ) - Scansionabile via air-gap"
             def_name = "pqpg-messaggio-cifrato.png"

@@ -1,10 +1,12 @@
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use sha2::Sha256;
 use thiserror::Error;
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
 use zeroize::Zeroizing;
@@ -24,12 +26,28 @@ pub enum CryptoError {
 }
 
 pub const MESSAGE_MAGIC: &[u8; 4] = b"PQPM";
-pub const MESSAGE_VERSION: u8 = 0x01;
+/// Legacy v0.1.0 wire format: KEM_CT(1088) || X25519_PK(32) || NONCE(12) + HKDF-SHA256
+pub const MESSAGE_VERSION_V1: u8 = 0x01;
+/// Modern v0.2+ wire format: X25519_PK(32) || KEM_CT(1088) || NONCE(12) + HPQC Split-PRF
+pub const MESSAGE_VERSION_V2: u8 = 0x02;
+pub const MESSAGE_VERSION: u8 = MESSAGE_VERSION_V2;
 
 pub const X25519_PK_LEN: usize = 32;
 pub const KEM_CT_LEN: usize = 1088;
 pub const NONCE_LEN: usize = 12;
 pub const HEADER_LEN: usize = 4 + 1 + X25519_PK_LEN + KEM_CT_LEN + NONCE_LEN; // 1137 bytes
+
+fn derive_legacy_v1_key(kem_ss: &[u8], x25519_ss: &[u8]) -> Zeroizing<[u8; 32]> {
+    let mut ikm = Zeroizing::new(Vec::with_capacity(kem_ss.len() + x25519_ss.len()));
+    ikm.extend_from_slice(kem_ss);
+    ikm.extend_from_slice(x25519_ss);
+
+    let hk = Hkdf::<Sha256>::new(Some(b"PQPG-HYBRID-KEM-V1"), &ikm);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(b"chacha20-poly1305-key", okm.as_mut())
+        .expect("32 bytes is valid length for HKDF");
+    okm
+}
 
 /// Giacon, Heuer & Poettering KEM Combiner (HPQC Split-PRF Specification)
 /// Domain-separated, length-prefixed split PRF combining X25519 and ML-KEM-768.
@@ -124,15 +142,7 @@ pub fn encrypt_message(recipient: &PublicKey, plaintext: &[u8]) -> Result<Vec<u8
     Ok(out)
 }
 
-/// Decrypts ciphertext with recipient's hybrid private key
-pub fn decrypt_message(recipient_sk: &PrivateKey, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    if ciphertext.len() < HEADER_LEN + 16 {
-        return Err(CryptoError::InvalidFormat);
-    }
-    if &ciphertext[0..4] != MESSAGE_MAGIC || ciphertext[4] != MESSAGE_VERSION {
-        return Err(CryptoError::InvalidFormat);
-    }
-
+fn decrypt_split_prf(recipient_sk: &PrivateKey, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let x25519_pk_bytes: [u8; 32] = ciphertext[5..5 + X25519_PK_LEN]
         .try_into()
         .map_err(|_| CryptoError::InvalidFormat)?;
@@ -162,11 +172,59 @@ pub fn decrypt_message(recipient_sk: &PrivateKey, ciphertext: &[u8]) -> Result<V
     let cipher = ChaCha20Poly1305::new(aead_key.as_slice().into());
     let nonce = Nonce::from_slice(nonce_bytes);
 
-    let plaintext = cipher
+    cipher
         .decrypt(nonce, payload)
-        .map_err(|_| CryptoError::AeadError)?;
+        .map_err(|_| CryptoError::AeadError)
+}
 
-    Ok(plaintext)
+fn decrypt_legacy_v1(recipient_sk: &PrivateKey, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let kem_ct_bytes = &ciphertext[5..5 + KEM_CT_LEN];
+    let x25519_pk_bytes: [u8; 32] = ciphertext[5 + KEM_CT_LEN..5 + KEM_CT_LEN + X25519_PK_LEN]
+        .try_into()
+        .map_err(|_| CryptoError::InvalidFormat)?;
+    let nonce_bytes = &ciphertext[5 + KEM_CT_LEN + X25519_PK_LEN..HEADER_LEN];
+    let payload = &ciphertext[HEADER_LEN..];
+
+    let dk_encoded = Encoded::<<MlKem768 as KemCore>::DecapsulationKey>::try_from(recipient_sk.kem_sk_bytes.as_slice())
+        .map_err(|_| CryptoError::InvalidFormat)?;
+    let dk = <MlKem768 as KemCore>::DecapsulationKey::from_bytes(&dk_encoded);
+    let ct_encoded = ml_kem::Ciphertext::<MlKem768>::try_from(kem_ct_bytes)
+        .map_err(|_| CryptoError::InvalidFormat)?;
+    let kem_ss = dk.decapsulate(&ct_encoded).map_err(|_| CryptoError::KemError)?;
+
+    let ephemeral_x_pk = X25519PublicKey::from(x25519_pk_bytes);
+    let x25519_ss = Zeroizing::new(recipient_sk.x25519_sk.diffie_hellman(&ephemeral_x_pk));
+
+    let aead_key = derive_legacy_v1_key(kem_ss.as_slice(), x25519_ss.as_bytes());
+
+    let cipher = ChaCha20Poly1305::new(aead_key.as_slice().into());
+    let nonce = Nonce::from_slice(nonce_bytes);
+
+    cipher
+        .decrypt(nonce, payload)
+        .map_err(|_| CryptoError::AeadError)
+}
+
+/// Decrypts ciphertext with recipient's hybrid private key.
+/// Supports v2 (0x02, HPQC Split-PRF) and legacy v1 (0x01, HKDF-SHA256,
+/// with fallback to Split-PRF for early v0.2.0 ciphertexts tagged 0x01).
+pub fn decrypt_message(recipient_sk: &PrivateKey, ciphertext: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    if ciphertext.len() < HEADER_LEN + 16 {
+        return Err(CryptoError::InvalidFormat);
+    }
+    if &ciphertext[0..4] != MESSAGE_MAGIC {
+        return Err(CryptoError::InvalidFormat);
+    }
+
+    match ciphertext[4] {
+        MESSAGE_VERSION_V2 => decrypt_split_prf(recipient_sk, ciphertext),
+        MESSAGE_VERSION_V1 => match decrypt_legacy_v1(recipient_sk, ciphertext) {
+            Ok(pt) => Ok(pt),
+            Err(CryptoError::AeadError) => decrypt_split_prf(recipient_sk, ciphertext),
+            Err(e) => Err(e),
+        },
+        _ => Err(CryptoError::InvalidFormat),
+    }
 }
 
 /// Generates an Ed25519 detached digital signature
@@ -245,9 +303,45 @@ mod tests {
 
         let encrypted = encrypt_message(&pk, message).expect("encryption failed");
         assert_eq!(&encrypted[0..4], MESSAGE_MAGIC);
+        assert_eq!(encrypted[4], MESSAGE_VERSION_V2);
 
         let decrypted = decrypt_message(&sk, &encrypted).expect("decryption failed");
         assert_eq!(decrypted, message);
+    }
+
+    #[test]
+    fn test_legacy_v1_hkdf_and_early_v020_fallback() {
+        let (sk, pk) = PrivateKey::generate();
+        let message = b"Legacy v0.1.0 HKDF message compatibility check.";
+
+        // Build exact v0.1.0 ciphertext: MAGIC || 0x01 || KEM_CT || X25519_PK || NONCE || PAYLOAD
+        let ek_encoded = Encoded::<<MlKem768 as KemCore>::EncapsulationKey>::try_from(pk.kem_pk_bytes.as_slice()).unwrap();
+        let ek = <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&ek_encoded);
+        let (kem_ct, kem_ss) = ek.encapsulate(&mut OsRng).unwrap();
+        let eph_sk = EphemeralSecret::random_from_rng(OsRng);
+        let eph_pk = X25519PublicKey::from(&eph_sk);
+        let x_ss = eph_sk.diffie_hellman(&pk.x25519_pk);
+        let key = derive_legacy_v1_key(kem_ss.as_slice(), x_ss.as_bytes());
+        let cipher = ChaCha20Poly1305::new(key.as_slice().into());
+        let nonce_bytes = [7u8; NONCE_LEN];
+        let payload = cipher.encrypt(Nonce::from_slice(&nonce_bytes), message.as_slice()).unwrap();
+
+        let mut v1_ct = Vec::with_capacity(HEADER_LEN + payload.len());
+        v1_ct.extend_from_slice(MESSAGE_MAGIC);
+        v1_ct.push(MESSAGE_VERSION_V1);
+        v1_ct.extend_from_slice(kem_ct.as_slice());
+        v1_ct.extend_from_slice(eph_pk.as_bytes());
+        v1_ct.extend_from_slice(&nonce_bytes);
+        v1_ct.extend_from_slice(&payload);
+
+        let decrypted = decrypt_message(&sk, &v1_ct).expect("v1 legacy decrypt failed");
+        assert_eq!(decrypted, message);
+
+        // Also test early v0.2.0 ciphertext (Split-PRF layout but tagged 0x01)
+        let mut early_v020 = encrypt_message(&pk, message).unwrap();
+        early_v020[4] = MESSAGE_VERSION_V1;
+        let decrypted_fallback = decrypt_message(&sk, &early_v020).expect("early v0.2.0 fallback failed");
+        assert_eq!(decrypted_fallback, message);
     }
 
     #[test]
